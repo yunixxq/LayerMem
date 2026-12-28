@@ -15,7 +15,7 @@ class LayerMemConfig(BaseModel):
     user_id: str = Field(..., description="The user id of the memory system.")
     save_dir: str = Field(
         default="vector_store/layermem",
-        description="Directory holding Qdrant and SQLite memory stores for this user.",
+        description="Directory holding the Qdrant memory store for this user.",
     )
 
     retriever_name_or_path: str = Field(
@@ -40,15 +40,8 @@ class LayerMemConfig(BaseModel):
     buffer_turn_threshold: int = Field(default=10)
     buffer_token_threshold: int = Field(default=4096)
     theta_cluster: float = Field(default=0.75)
-    theta_dup: float = Field(default=0.92)
-    theta_confirm: float = Field(default=0.90)
-    state_attribute_high: float = Field(default=0.90)
-    state_attribute_low: float = Field(default=0.75)
-    state_attribute_top_k: int = Field(default=5)
     theta_retrieval: float = Field(default=0.6)
-    K1: int = Field(default=10)
-    K2: int = Field(default=7)
-    K3: int = Field(default=5)
+    K_count: int = Field(default=2, ge=2)
     top_k: int = Field(default=10)
     collection_name: Optional[str] = Field(default=None)
     on_disk: bool = Field(default=True)
@@ -84,15 +77,8 @@ class LayerMemLayer(BaseMemoryLayer):
             buffer_turn_threshold=config.buffer_turn_threshold,
             buffer_token_threshold=config.buffer_token_threshold,
             theta_cluster=config.theta_cluster,
-            theta_dup=config.theta_dup,
-            theta_confirm=config.theta_confirm,
-            state_attribute_high=config.state_attribute_high,
-            state_attribute_low=config.state_attribute_low,
-            state_attribute_top_k=config.state_attribute_top_k,
             theta_retrieval=config.theta_retrieval,
-            K1=config.K1,
-            K2=config.K2,
-            K3=config.K3,
+            K_count=config.K_count,
             top_k=config.top_k,
             qdrant_path=os.path.join(config.save_dir, "qdrant"),
             collection_name=config.collection_name or config.user_id, # 用于构建qdrant的存储标识
@@ -107,6 +93,7 @@ class LayerMemLayer(BaseMemoryLayer):
             config.llm_model,
         )
 
+    # 用于处理对话中的消息，每次处理均需要判断是否已经超过dialog_buffer的阈值，若超过则需要flush
     def add_message(self, message: Dict[str, str], **kwargs) -> None:
         payload = dict(message)
         timestamp = kwargs.get("timestamp")
@@ -114,7 +101,6 @@ class LayerMemLayer(BaseMemoryLayer):
             payload.setdefault("timestamp", timestamp)
         self.memory.add([payload])
 
-    # 用于处理对话中的消息，每次处理均需要判断是否已经超过dialog_buffer的阈值，若超过则需要flush
     def add_messages(self, messages: List[Dict[str, str]], **kwargs) -> None:
         timestamp = kwargs.get("timestamp")
         for message in messages:
@@ -127,7 +113,7 @@ class LayerMemLayer(BaseMemoryLayer):
         logger.info("memory stats: %s", self.memory.stats())
 
     def load_memory(self, user_id: Optional[str] = None) -> bool:
-        return self.memory.store.count() + self.memory.state_chain.count() > 0
+        return self.memory.store.count() > 0
 
     def retrieve(
         self, query: str, k: int = 10, **kwargs
@@ -135,7 +121,6 @@ class LayerMemLayer(BaseMemoryLayer):
         memories = self.memory.retrieve(
             query,
             k=k,
-            query_time=kwargs.get("query_time"),
         )
         outputs: List[Dict[str, Union[str, Dict[str, Any]]]] = []
         for text in memories:

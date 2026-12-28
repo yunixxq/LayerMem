@@ -19,7 +19,6 @@ layermem/
 │   │   ├── embedder/
 │   │   │   ├── __init__.py
 │   │   │   ├── factory.py         # EmbedderFactory.from_config()
-│   │   │   ├── huggingface.py     # 本地 SentenceTransformer / TEI API
 │   │   │   └── openai.py          # OpenAI 兼容 Embeddings API
 │   │   └── llm/
 │   │       ├── __init__.py
@@ -68,18 +67,15 @@ layermem/
 
 **功能：** 将文本转为向量，供聚类和检索使用。
 
-两种后端：
-
-- `huggingface`：本地 `SentenceTransformer`；配置了 `base_url` 时改走 TEI 的 OpenAI 兼容接口；
-- `openai`：OpenAI 或其他兼容 Embeddings API 的远程服务。
+仅支持 `openai` embedding 后端：OpenAI 或其他兼容 Embeddings API 的服务。
 
 统一入口 `EmbedderFactory.from_config(config)`，接受 `EmbedderConfig`、 `{"model_name": ..., "configs": {...}}` 映射，或 `None`。具体实现提供 `embed(text)`（接受单条字符串或列表，按同样形状返回）和 `get_stats()`。
 
 **实现要点：**
 
-- 后端类按点号路径**延迟导入**，`import layermem.memory` 不会拖入 sentence-transformers / torch。
+- 工厂仅注册 `TextEmbedderOpenAI`；不加载本地 embedding 模型。
 - 构造时对传入的 config 做副本（`dataclasses.replace`）：`model`、`embedding_dims` 的默认值填充只作用于副本，不会污染与 clusterer、vector store 共用的那份配置。
-- `embedding_dims` 在本地后端由模型自省得到；在远程后端由**首次响应**的长度反推并记录——建 Qdrant collection 需要它，而 TEI 不提供维度查询接口。
+- `embedding_dims` 可显式配置，未配置时由**首次响应**的长度反推并记录——建 Qdrant collection 需要它，而 TEI 不提供维度查询接口。
 - `pass_dimensions` 默认 `False`：只有少数服务商支持 OpenAI 的 `dimensions` 参数，vLLM / TEI 等会直接返回 400。
 - `verify_ssl` 默认 `True`。LightMem 为访问自签名的内部端点全局关闭了证书校验，这里改为显式开关。
 
@@ -668,18 +664,10 @@ python3.13 -m venv .venv             # 需 3.10–3.13（见 pyproject requires-
 .venv/bin/pip install -e ".[dev]"    # 全部依赖 + pytest
 ```
 
-**两个已在本机验证过的环境坑：**
-
-- **HuggingFace 直连不通**，模型下载必须走镜像：`export HF_ENDPOINT=https://hf-mirror.com`。本地 embedding 后端、`transformers` 后端，以及后续所有 `from_pretrained` / `load_dataset` 都受影响；不加会在连接阶段挂起后报错，看起来像代码 bug。
-- **macOS 27 无法加载 scipy 1.15.3 的 arm64 wheel**（dyld 拒绝其 `__thread_bss` 段），会让 `import sentence_transformers` 直接失败。pyproject 已放宽为 `scipy>=1.16` 并附注释。
-
 **测试：**
 
 ```bash
-.venv/bin/pytest tests/ -m "not integration"                          # 快速用例，无需网络
-HF_ENDPOINT=https://hf-mirror.com .venv/bin/pytest tests/ -m integration   # 含真实模型下载
+.venv/bin/pytest tests/ -q
 ```
 
-当前覆盖 `memory/embedder/` 与 `memory/llm/`：prompt 渲染、对话时间戳渲染、JSON 容错解析、
-两个工厂的后端选择、embedder 的批量/单条一致性、config 不被改写、LLM 的 JSON 模式降级与
-token 统计，以及一次真实的本地 embedding 往返。其余模块实现时应同步补齐测试。
+测试使用模拟 API 响应和本地临时 Qdrant 数据，不需要下载 embedding 模型。

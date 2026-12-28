@@ -30,7 +30,6 @@ def memory_search(
     top_k: int = 10,
     strict: bool = True, 
     dataset: Optional[MemoryDataset] = None,
-    query_time: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Search memories for a given user based on questions."""
     config = config or {}
@@ -87,17 +86,7 @@ def memory_search(
     for qa_pair in pbar:
         query = qa_pair.question
         # Perform retrieval using the unified interface
-        # LayerMem uses this as the anchor for relative time references in
-        # state queries. Other baselines do not expose this argument, so keep
-        # their retrieval interfaces unchanged.
-        if layer_type == "LayerMem":
-            retrieved_memories = layer.retrieve(
-                query,
-                k=top_k,
-                query_time=query_time,
-            )
-        else:
-            retrieved_memories = layer.retrieve(query, k=top_k)
+        retrieved_memories = layer.retrieve(query, k=top_k)
         # MemZeroGraph return a dict with "memories" and "relations"
         retrieval_result = {
             "retrieved_memories": retrieved_memories,
@@ -215,10 +204,6 @@ if __name__ == "__main__":
         for trajectory, qa_pairs in zip(*dataset[args.start_idx: args.end_idx]):
             user_id = f"user_{dataset.__class__.__name__}_{trajectory.metadata['id']}"
             non_empty_sessions = [session for session in trajectory.sessions if len(session) > 0]
-            query_time = max(
-                (session.timestamp for session in non_empty_sessions),
-                default=None,
-            )
             future = executor.submit(
                 memory_search,
                 args.memory_type,
@@ -228,7 +213,6 @@ if __name__ == "__main__":
                 top_k=args.top_k,
                 strict=args.strict,
                 dataset=dataset,
-                query_time=query_time,
             )
             futures.append(future)
         for future in tqdm(

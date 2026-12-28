@@ -11,10 +11,7 @@ from layermem.configs.config import LLMConfig
 from layermem.memory.llm import LLMFactory, conversation_text
 from layermem.pipeline.buffer import DialogBuffer
 from layermem.pipeline.extractor import Extractor
-from layermem.prompts.extraction import (
-    FACTUAL_RELATIONAL_EXTRACTION_PROMPT,
-    STATE_EXTRACTION_PROMPT,
-)
+from layermem.prompts.extraction import EXTRACTION_PROMPT
 
 
 class RecordingLLM:
@@ -67,10 +64,7 @@ def extract_batches(trajectories, llm, turn_threshold=10, token_threshold=4096):
                 "input_tokens_estimate": tokens,
                 "messages": batch,
                 "dialog_buffer": rendered_dialog,
-                "prompts": {
-                    "factual_relational": FACTUAL_RELATIONAL_EXTRACTION_PROMPT + "\n\n" + rendered_dialog,
-                    "state": STATE_EXTRACTION_PROMPT + "\n\n" + rendered_dialog,
-                },
+                "prompt": EXTRACTION_PROMPT + "\n\n" + rendered_dialog,
                 "attempts": recorder.attempts,
                 "atoms": {kind: [asdict(entry) for entry in entries] for kind, entries in atoms.items()},
             }
@@ -161,13 +155,12 @@ def main():
         temperature=config.get("llm_temperature", 0.0),
     ))
     records = []
-    counts = {kind: 0 for kind in ("factual", "relational", "state")}
+    counts = {kind: 0 for kind in ("factual", "relational")}
     try:
         save_batches(paths[0], records)
         with paths[1].open("w", encoding="utf-8") as review:
             review.write(f"# 抽取检查：{config['llm_model']}\n\n")
-            review.write("仅检查 Extractor 返回的原子；未聚类、入库或构建状态链。\n\n")
-            review.write("mention_time 和 source_dialog_ids 来自每条记忆的来源消息；未知 event_time 使用该消息的 mention_time。\n\n")
+            review.write("仅检查 Extractor 返回的 Factual / Relational 原子；未聚类、入库或压缩。\n\n")
             for record in extract_batches(dataset.trajectories[args.start_idx:args.end_idx], llm, turns, tokens):
                 records.append(record)
                 save_batches(paths[0], records)

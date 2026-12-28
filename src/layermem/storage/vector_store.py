@@ -6,55 +6,38 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from qdrant_client import QdrantClient, models
 
-from layermem.core.schema import Entry, entry_from_payload, normalize_time
+from layermem.core.schema import ENTRY_TYPES, Entry, entry_from_payload
 
 logger = logging.getLogger(__name__)
 
 DENSE = "dense"
 SPARSE = "sparse"
-
-# State nodes live in SQLite. The attribute index is managed separately and
-# never included in memory-vector queries.
-COLLECTIONS = ("factual", "relational")
-
-# Payload fields that get an index inside each collection. Without one,
-# Qdrant filters degrade to a full scan.
-INDEXED_FIELDS = ("layer", "topic_id", "subject", "attribute")
-
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+INDEXED_FIELDS = ("layer", "current_topic_id", "source_topic_id")
+_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 _STOPWORDS = frozenset(
-    """a an and are as at be by for from has have i in is it its of on or that the
-    to was were will with""".split()
+    "a an and are as at be by for from has have i in is it its of on or that the to was were will with".split()
 )
 
 
 def _hash_token(token: str, dim: int) -> int:
-    """Map a token into the sparse index space.
-
-    Collisions simply make two rare terms share an IDF; at 2**20 buckets that
-    is a good trade for not having to persist and migrate a vocabulary.
-    """
-    from zlib import crc32  # stable across processes and runs, unlike hash()
+    from zlib import crc32
 
     return crc32(token.encode("utf-8")) % dim
 
 
 def sparse_encode(text: str, dim: int) -> models.SparseVector:
-    """Term-frequency sparse vector (IDF is applied server-side)."""
     counts: Dict[int, float] = {}
     for token in _TOKEN_RE.findall(text.lower()):
         if token in _STOPWORDS or len(token) < 2:
             continue
         index = _hash_token(token, dim)
         counts[index] = counts.get(index, 0.0) + 1.0
-    if not counts:
-        return models.SparseVector(indices=[], values=[])
     indices = sorted(counts)
     return models.SparseVector(indices=indices, values=[counts[i] for i in indices])
 
 
 class VectorStore:
-    """Vector persistence for factual/relational entries."""
+    """Qdrant storage with one physical collection per memory track."""
 
     def __init__(
         self,
@@ -67,12 +50,10 @@ class VectorStore:
     ) -> None:
         self.path = path
         self.collection_name = collection_name
-        self.sparse_dim = sparse_dim
         self.embedding_dims = embedding_dims
+        self.sparse_dim = sparse_dim
         self._on_disk = on_disk
         self._client = client
-
-    # ---------------------------------------------------------------- setup
 
     @property
     def client(self) -> QdrantClient:
@@ -81,26 +62,18 @@ class VectorStore:
         return self._client
 
     def collection_for(self, entry_type: str) -> str:
-        """Physical collection holding one perspective."""
-        if entry_type not in COLLECTIONS:
-            raise ValueError(
-                f"Unknown entry_type {entry_type!r}; expected one of {COLLECTIONS}"
-            )
+        if entry_type not in ENTRY_TYPES:
+            raise ValueError(f"Unknown entry_type {entry_type!r}; expected {ENTRY_TYPES}")
         return f"{self.collection_name}_{entry_type}"
 
-    def _collections(self, entry_type: Optional[str] = None) -> List[str]:
-        """Collections a query must touch.
-
-        Naming an ``entry_type`` is the fast path — one collection. Leaving it
-        out fans out across both vector collections, which is needed for
-        cross-perspective scans or ``get_by_id`` without knowing the type, but costs two
-        round trips.
-        """
-        if entry_type is not None:
-            if isinstance(entry_type, (list, tuple, set)):
-                return [self.collection_for(t) for t in entry_type]
-            return [self.collection_for(entry_type)]
-        return [self.collection_for(t) for t in COLLECTIONS]
+    def _collections(self, entry_type: Optional[str | Sequence[str]] = None) -> List[str]:
+        if entry_type is None:
+            types = ENTRY_TYPES
+        elif isinstance(entry_type, (list, tuple, set)):
+            types = tuple(entry_type)
+        else:
+            types = (entry_type,)
+        return [self.collection_for(memory_type) for memory_type in types]
 
     def connect(self, path: Optional[str] = None) -> "VectorStore":
         self._client = QdrantClient(path=path or self.path)
@@ -113,20 +86,17 @@ class VectorStore:
             self._client = None
 
     def ensure_collections(self) -> None:
-        """Create any missing per-perspective collection."""
-        for entry_type in COLLECTIONS:
+        for entry_type in ENTRY_TYPES:
             name = self.collection_for(entry_type)
             if self.client.collection_exists(name):
                 continue
             self.client.create_collection(
                 collection_name=name,
-                vectors_config={
-                    DENSE: models.VectorParams(
-                        size=self.embedding_dims,
-                        distance=models.Distance.COSINE,
-                        on_disk=self._on_disk,
-                    )
-                },
+                vectors_config={DENSE: models.VectorParams(
+                    size=self.embedding_dims,
+                    distance=models.Distance.COSINE,
+                    on_disk=self._on_disk,
+                )},
                 sparse_vectors_config={
                     SPARSE: models.SparseVectorParams(modifier=models.Modifier.IDF)
                 },
@@ -138,27 +108,22 @@ class VectorStore:
                     field_schema=models.PayloadSchemaType.KEYWORD,
                 )
 
-    # ---------------------------------------------------------------- write
-
     def upsert(self, entry: Entry, dense: Sequence[float]) -> None:
         payload = entry.payload()
         payload["id"] = entry.id
         self.client.upsert(
             collection_name=self.collection_for(entry.entry_type),
-            points=[
-                models.PointStruct(
-                    id=entry.id,
-                    vector={
-                        DENSE: list(dense),
-                        SPARSE: sparse_encode(entry.memory, self.sparse_dim),
-                    },
-                    payload=payload,
-                )
-            ],
+            points=[models.PointStruct(
+                id=entry.id,
+                vector={
+                    DENSE: list(dense),
+                    SPARSE: sparse_encode(entry.memory, self.sparse_dim),
+                },
+                payload=payload,
+            )],
         )
 
     def delete(self, ids: Iterable[str], entry_type: Optional[str] = None) -> None:
-        """Delete by id. Fans out unless the caller knows the perspective."""
         ids = list(ids)
         if not ids:
             return
@@ -171,70 +136,41 @@ class VectorStore:
     def update_payload(
         self, entry_id: str, patch: Dict[str, Any], entry_type: Optional[str] = None
     ) -> bool:
-        """Patch a payload, in whichever perspective collection holds the id.
-
-        A caller that knows the perspective can avoid searching both collections.
-
-        Fanning out has a wrinkle worth knowing: Qdrant's *embedded* client
-        raises ``KeyError`` when asked to patch a point that is not in that
-        collection, whereas a server-side deployment treats it as a no-op. So
-        "not in this collection" is caught and treated as "keep looking".
-
-        Returns ``True`` when some collection held the id. A ``False`` means
-        the caller passed an id that is not stored anywhere — usually a stale
-        reference — and is worth surfacing rather than swallowing.
-        """
-        patch = dict(patch)
-        for name in ("mention_time", "event_time"):
-            legacy = "float_" + name
-            if legacy in patch:
-                patch.setdefault(name, patch.pop(legacy))
-            if name in patch:
-                patch[name] = normalize_time(patch[name])
         for collection in self._collections(entry_type):
             try:
                 self.client.set_payload(
-                    collection_name=collection,
-                    payload=patch,
-                    points=[entry_id],
+                    collection_name=collection, payload=dict(patch), points=[entry_id]
                 )
-            except Exception:  # noqa: BLE001 - missing point in this collection
+            except Exception:  # embedded Qdrant raises for a missing point
                 continue
             return True
-        logger.warning("update_payload: no collection holds id %s", entry_id)
         return False
-
-    # ---------------------------------------------------------------- read
 
     @staticmethod
     def _build_filter(
         layer: Optional[str | Sequence[str]] = None,
-        topic_id: Optional[str] = None,
-        subject: Optional[str] = None,
-        attribute: Optional[str] = None,
+        current_topic_id: Optional[str | Sequence[str]] = None,
+        source_topic_id: Optional[str | Sequence[str]] = None,
+        topic_id: Optional[str | Sequence[str]] = None,
     ) -> Optional[models.Filter]:
-        def match(value):
+        def match(value: Any) -> Any:
             if isinstance(value, (list, tuple, set)):
                 return models.MatchAny(any=list(value))
             return models.MatchValue(value=value)
 
+        current_topic_id = current_topic_id if current_topic_id is not None else topic_id
         conditions: List[models.Condition] = []
         if layer is not None:
             conditions.append(models.FieldCondition(key="layer", match=match(layer)))
-        if topic_id is not None:
-            conditions.append(models.FieldCondition(key="topic_id", match=match(topic_id)))
-        if subject is not None:
-            conditions.append(models.FieldCondition(key="subject", match=match(subject)))
-        if attribute is not None:
-            conditions.append(models.FieldCondition(key="attribute", match=match(attribute)))
+        if current_topic_id is not None:
+            conditions.append(models.FieldCondition(key="current_topic_id", match=match(current_topic_id)))
+        if source_topic_id is not None:
+            conditions.append(models.FieldCondition(key="source_topic_id", match=match(source_topic_id)))
         return models.Filter(must=conditions) if conditions else None
 
     @staticmethod
     def _to_entry(point: Any) -> Entry:
         payload = dict(point.payload or {})
-        # The point id is authoritative: without it Entry would fall back to
-        # its default factory and hand back a fresh UUID, which would make
-        # every later update_payload/delete target a row that does not exist.
         payload["id"] = str(point.id)
         return entry_from_payload(payload)
 
@@ -242,15 +178,10 @@ class VectorStore:
         self,
         dense: Sequence[float],
         limit: int,
-        entry_type: Optional[str] = None,
+        entry_type: Optional[str | Sequence[str]] = None,
         score_threshold: Optional[float] = None,
         **filters: Any,
     ) -> List[Tuple[Entry, float]]:
-        """Dense-only ANN search.
-
-        Cosine scores are comparable across collections, so an unfiltered
-        search simply merges both vector collections by score.
-        """
         query_filter = self._build_filter(**filters)
         hits: List[Tuple[Entry, float]] = []
         for collection in self._collections(entry_type):
@@ -263,7 +194,7 @@ class VectorStore:
                 query_filter=query_filter,
                 with_payload=True,
             )
-            hits.extend((self._to_entry(p), float(p.score)) for p in response.points)
+            hits.extend((self._to_entry(point), float(point.score)) for point in response.points)
         hits.sort(key=lambda item: item[1], reverse=True)
         return hits[:limit]
 
@@ -272,106 +203,73 @@ class VectorStore:
         dense: Sequence[float],
         query_text: str,
         limit: int,
-        entry_type: Optional[str] = None,
+        entry_type: Optional[str | Sequence[str]] = None,
         prefetch_limit: Optional[int] = None,
         **filters: Any,
     ) -> List[Tuple[Entry, float]]:
-        """Dense + sparse recall fused server-side with RRF, per collection.
-
-        Fusion scores are *rank*-based, so they are not comparable between
-        collections; when this fans out, results are interleaved round-robin
-        rather than merged by score. Pass ``entry_type`` whenever it is known.
-
-        No absolute similarity threshold applies here — callers wanting a
-        dense-only floor should use :meth:`search`.
-        """
         prefetch_limit = prefetch_limit or max(limit * 4, 20)
         sparse_query = sparse_encode(query_text, self.sparse_dim)
         query_filter = self._build_filter(**filters)
-
         if not sparse_query.indices:
-            return self.search(
-                dense, limit, entry_type=entry_type, **filters
-            )
+            return self.search(dense, limit, entry_type=entry_type, **filters)
 
         per_collection: List[List[Tuple[Entry, float]]] = []
         for collection in self._collections(entry_type):
             response = self.client.query_points(
                 collection_name=collection,
                 prefetch=[
-                    models.Prefetch(
-                        query=list(dense),
-                        using=DENSE,
-                        limit=prefetch_limit,
-                        filter=query_filter,
-                    ),
-                    models.Prefetch(
-                        query=sparse_query,
-                        using=SPARSE,
-                        limit=prefetch_limit,
-                        filter=query_filter,
-                    ),
+                    models.Prefetch(query=list(dense), using=DENSE, limit=prefetch_limit, filter=query_filter),
+                    models.Prefetch(query=sparse_query, using=SPARSE, limit=prefetch_limit, filter=query_filter),
                 ],
                 query=models.FusionQuery(fusion=models.Fusion.RRF),
                 limit=limit,
                 query_filter=query_filter,
                 with_payload=True,
             )
-            per_collection.append(
-                [(self._to_entry(p), float(p.score)) for p in response.points]
-            )
+            per_collection.append([
+                (self._to_entry(point), float(point.score)) for point in response.points
+            ])
 
         if len(per_collection) == 1:
             return per_collection[0]
-
-        # Round-robin across collections: each one's rank-1 gets a slot before
-        # any rank-2, which keeps every perspective represented without
-        # pretending their fusion scores are on one scale.
         merged: List[Tuple[Entry, float]] = []
-        for rank in range(max((len(c) for c in per_collection), default=0)):
-            for hits in per_collection:
-                if rank < len(hits):
-                    merged.append(hits[rank])
+        for rank in range(max((len(items) for items in per_collection), default=0)):
+            for items in per_collection:
+                if rank < len(items):
+                    merged.append(items[rank])
                 if len(merged) >= limit:
                     return merged
-        return merged[:limit]
+        return merged
 
     def scroll(
         self,
         limit: int = 1000,
-        entry_type: Optional[str] = None,
+        entry_type: Optional[str | Sequence[str]] = None,
         **filters: Any,
     ) -> List[Entry]:
-        """Exact filter, no ANN. Used by the clusterer and the compressor.
-
-        ``limit`` is **per collection**, not a global cap. When this fans out,
-        every perspective gets its own budget — otherwise one perspective with
-        many matching rows would crowd the others out entirely, which is the
-        wrong default for cross-perspective scans
-        want everything that matches).
-        """
+        """Read up to ``limit`` matching entries across all requested tracks."""
         query_filter = self._build_filter(**filters)
         entries: List[Entry] = []
         for collection in self._collections(entry_type):
-            records, _ = self.client.scroll(
-                collection_name=collection,
-                scroll_filter=query_filter,
-                limit=limit,
-                with_payload=True,
-                with_vectors=False,
-            )
-            entries.extend(self._to_entry(r) for r in records)
-        return entries
+            offset = None
+            while len(entries) < limit:
+                page_limit = min(256, limit - len(entries))
+                records, offset = self.client.scroll(
+                    collection_name=collection,
+                    scroll_filter=query_filter,
+                    offset=offset,
+                    limit=page_limit,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                entries.extend(self._to_entry(record) for record in records)
+                if offset is None or not records:
+                    break
+        return entries[:limit]
 
-    def get_by_id(
-        self, entry_id: str, entry_type: Optional[str] = None
-    ) -> Optional[Entry]:
+    def get_by_id(self, entry_id: str, entry_type: Optional[str] = None) -> Optional[Entry]:
         for collection in self._collections(entry_type):
-            records = self.client.retrieve(
-                collection_name=collection,
-                ids=[entry_id],
-                with_payload=True,
-            )
+            records = self.client.retrieve(collection_name=collection, ids=[entry_id], with_payload=True)
             if records:
                 return self._to_entry(records[0])
         return None
@@ -380,10 +278,7 @@ class VectorStore:
         query_filter = self._build_filter(**filters)
         total = 0
         for collection in self._collections(entry_type):
-            result = self.client.count(
-                collection_name=collection,
-                count_filter=query_filter,
-                exact=True,
-            )
-            total += int(result.count)
+            total += int(self.client.count(
+                collection_name=collection, count_filter=query_filter, exact=True
+            ).count)
         return total

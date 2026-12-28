@@ -1,5 +1,4 @@
-"""OpenAI-compatible LLM backend for LayerMem memory extraction."""
-
+import logging
 import os
 from typing import Any, Dict, List, Optional
 
@@ -7,23 +6,21 @@ import httpx
 from openai import OpenAI
 
 from layermem.configs.config import LLMConfig
+from layermem.core.schema import Message
 from layermem.memory.llm.utils import (
-    Conversation,
-    Message,
     conversation_text,
-    normalize_factual_relational,
-    normalize_state,
+    normalize_extraction,
     parse_json_object,
-    parse_json_value,
 )
 from layermem.prompts.extraction import (
-    FACTUAL_RELATIONAL_EXTRACTION_PROMPT,
-    STATE_EXTRACTION_PROMPT,
+    EXTRACTION_PROMPT,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAILLM:
-    """Extract memories through the OpenAI Responses API."""
 
     def __init__(self, config: Optional[LLMConfig] = None):
         self.config = config or LLMConfig()
@@ -81,36 +78,20 @@ class OpenAILLM:
 
     def extract_memories(
         self,
-        conversation: Conversation,
+        conversation: List[Message],
     ) -> Dict[str, Any]:
-        """Run independent factual/relational and State extraction passes."""
         rendered = conversation_text(conversation)
-        factual_raw, factual_usage = self.generate_response(
+        logger.debug("extraction input conversation:\n%s", rendered)
+        raw, usage = self.generate_response(
             [{
                 "role": "user",
-                "content": FACTUAL_RELATIONAL_EXTRACTION_PROMPT + "\n\n" + rendered,
+                "content": EXTRACTION_PROMPT + "\n\n" + rendered,
             }]
         )
-        state_raw, state_usage = self.generate_response(
-            [{
-                "role": "user",
-                "content": STATE_EXTRACTION_PROMPT + "\n\n" + rendered,
-            }]
-        )
-        factual_result = normalize_factual_relational(parse_json_object(factual_raw))
-        state_result = normalize_state(parse_json_value(state_raw))
-        result = {
-            "factual": factual_result["factual"],
-            "relational": factual_result["relational"],
-            "state": state_result,
-        }
-        usage = {
-            key: factual_usage.get(key, 0) + state_usage.get(key, 0)
-            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-        }
+        result = normalize_extraction(parse_json_object(raw))
         result["meta"] = {
             "usage": usage,
-            "calls": 2,
+            "calls": 1,
         }
         return result
 

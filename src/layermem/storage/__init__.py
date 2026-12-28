@@ -1,14 +1,5 @@
-"""Persistence adapters and version-chain storage."""
+"""Persistence adapters for LayerMem's two memory tracks."""
 
-from .state_chain import ADD, HISTORICAL_INSERT, UPDATE, StateChain, StateTransition
 from .vector_store import VectorStore, sparse_encode
 
-__all__ = [
-    "ADD",
-    "HISTORICAL_INSERT",
-    "UPDATE",
-    "StateChain",
-    "StateTransition",
-    "VectorStore",
-    "sparse_encode",
-]
+__all__ = ["VectorStore", "sparse_encode"]

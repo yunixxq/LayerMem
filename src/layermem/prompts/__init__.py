@@ -1,20 +1,13 @@
-"""Central prompt definitions for the LayerMem pipeline."""
-
 from .compression import (
     FACTUAL_L2_PROMPT, FACTUAL_L3_PROMPT, FACTUAL_L4_PROMPT,
     RELATIONAL_L2_PROMPT, RELATIONAL_L3_PROMPT, RELATIONAL_L4_PROMPT,
 )
-from .extraction import (
-    FACTUAL_RELATIONAL_EXTRACTION_PROMPT,
-    STATE_EXTRACTION_PROMPT,
-)
+from .extraction import EXTRACTION_PROMPT
 from .retrieval import RETRIEVAL_PLANNER_PROMPT, render_planner_prompt
 
 __all__ = [
-    "FACTUAL_RELATIONAL_EXTRACTION_PROMPT",
-    "STATE_EXTRACTION_PROMPT",
+    "EXTRACTION_PROMPT",
     "FACTUAL_L2_PROMPT", "FACTUAL_L3_PROMPT", "FACTUAL_L4_PROMPT",
     "RELATIONAL_L2_PROMPT", "RELATIONAL_L3_PROMPT", "RELATIONAL_L4_PROMPT",
-    "RETRIEVAL_PLANNER_PROMPT",
-    "render_planner_prompt",
+    "RETRIEVAL_PLANNER_PROMPT", "render_planner_prompt",
 ]

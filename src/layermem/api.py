@@ -1,23 +1,23 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
 from layermem.compression.layer import LayerCompressor
 from layermem.configs.config import LayerMemConfig
-from layermem.core.schema import Entry, StateEntry, iso_to_ts
+from layermem.core.schema import Entry
 from layermem.memory.embedder import EmbedderFactory
 from layermem.memory.llm import LLMFactory
 from layermem.pipeline.buffer import DialogBuffer, Message
 from layermem.pipeline.clusterer import Clusterer
 from layermem.pipeline.extractor import Extractor
-from layermem.pipeline.normalizer import Normalizer
 from layermem.retrieval.retriever import RetrievalResult, Retriever
 from layermem.retrieval.router import RetrievalRouter
-from layermem.storage.state_chain import StateChain
 from layermem.storage.vector_store import VectorStore
 
 logger = logging.getLogger(__name__)
+
 
 class LayerMemory:
     def __init__(
@@ -30,7 +30,6 @@ class LayerMemory:
         self.config = config or LayerMemConfig()
         self.embedder = embedder or EmbedderFactory.from_config(self.config.embedder)
         self.llm = llm or LLMFactory.from_config(self.config.llm)
-
         self.store = store or VectorStore(
             path=self.config.qdrant_path,
             collection_name=self.config.collection_name,
@@ -39,126 +38,84 @@ class LayerMemory:
             on_disk=self.config.on_disk,
         )
         self.store.connect()
-
-        # 构建时传递layermem.json中的配置参数
         self.buffer = DialogBuffer(
             turn_threshold=self.config.buffer_turn_threshold,
             token_threshold=self.config.buffer_token_threshold,
         )
-        self.normalizer = Normalizer()
         self.extractor = Extractor(self.llm, self.config)
         self.clusterer = Clusterer(self.store, self.embedder, self.config)
-        self.state_chain = StateChain(self.store, self.embedder, self.config, llm=self.llm)
-        imported = self.state_chain.migrate_legacy()
-        if imported:
-            logger.info("imported %d legacy State nodes into SQLite", imported)
         self.compressor = LayerCompressor(
-            self.store,
-            self.embedder,
-            self.llm,
-            None,
-            self.config,
-            clusterer=self.clusterer,
+            self.store, self.embedder, self.llm, self.config, self.clusterer
         )
         self.router = RetrievalRouter(self.llm)
-        self.retriever = Retriever(self.store, self.embedder, self.state_chain, self.config)
+        self.retriever = Retriever(self.store, self.embedder, self.config)
 
     def add(self, messages: List[Message]) -> None:
-        """Stage messages, flushing whenever the buffer crosses a threshold."""
-        self.normalizer.observe_speakers(messages)
         for message in messages:
             self.buffer.add(message)
             if self.buffer.should_flush():
                 self.flush()
 
     def flush(self) -> Dict[str, int]:
-        """Extract and persist whatever is buffered."""
         batch = self.buffer.drain()
         if not batch:
-            return {"factual": 0, "relational": 0, "state": 0}
+            return {"factual": 0, "relational": 0}
+        atoms = self.extractor.extract(batch) # 从对话中提取出原子记忆
+        affected: Dict[tuple[str, str], List[Entry]] = {}
+        for entry_type in ("factual", "relational"):
+            for entry in atoms[entry_type]:
+                written = self._write_clustered(entry)
+                if written.current_topic_id:
+                    affected.setdefault((entry_type, written.current_topic_id), []).append(written)
+        for (entry_type, topic_id), entries in affected.items():
+            self.compressor.on_topic_batch(topic_id, entry_type, entries)
+        return {key: len(value) for key, value in atoms.items()}
 
-        atoms = self.extractor.extract(batch)
-        counts = {key: len(value) for key, value in atoms.items()}
+    # 计算 embedding + 匹配/创建主题 + 设置current_topic_id + 最后写入Qdrant
+    def _write_clustered(self, entry: Entry) -> Entry:
+        assignment = self.clusterer.assign(entry, layer="L1")
+        entry.current_topic_id = assignment.topic_id
+        self.store.upsert(entry, assignment.vector)
+        return entry
 
-        for entry in atoms["factual"] + atoms["relational"]:
-            self._write_clustered(entry)
-        for entry in atoms["state"]:
-            self._write_state(entry)
+    def retrieve(self, query: str, k: Optional[int] = None) -> List[str]:
+        return self.retrieve_detailed(query, k=k).memories
 
-        return counts
-
-    def _write_clustered(self, entry: Entry) -> None:
-        vector = self.clusterer.embed(entry.memory)
-        assignment = self.clusterer.assign(entry, vector)
-
-        entry.topic_id = assignment.topic_id
-        self.store.upsert(entry, vector)
-        self.compressor.on_write(assignment.topic_id, entry.entry_type)
-
-    def _write_state(self, entry: StateEntry) -> None:
-        entry.subject = self.normalizer.subject(entry.subject)
-        if not (entry.subject and entry.attribute and entry.value):
-            return
-        self.state_chain.handle(entry)
-
-    def retrieve(
-        self,
-        query: str,
-        k: Optional[int] = None,
-        query_time: Optional[str | float] = None,
-    ) -> List[str]:
-        """Return the memory texts that should be handed to the answer model."""
-        # LoCoMo has no question timestamp. Its caller supplies the last
-        # non-empty session timestamp as the query-time anchor so relative
-        # references such as "last year" are resolved against the dataset,
-        # rather than the wall clock of the machine running evaluation.
-        anchor = iso_to_ts(query_time) if query_time is not None else None
-        plan = self.router.plan(query, now=anchor, state_attributes=self.state_chain.nodes.attributes())
+    def retrieve_detailed(self, query: str, k: Optional[int] = None) -> RetrievalResult:
+        plan = self.router.plan(query)
         result = self.retriever.retrieve(query, plan, k=k)
         logger.debug("retrieved tracks=%s n=%d", result.tracks_used, len(result.memories))
-        return result.memories
-
-    def retrieve_detailed(
-        self,
-        query: str,
-        k: Optional[int] = None,
-        query_time: Optional[str | float] = None,
-    ) -> RetrievalResult:
-        anchor = iso_to_ts(query_time) if query_time is not None else None
-        plan = self.router.plan(query, now=anchor, state_attributes=self.state_chain.nodes.attributes())
-        return self.retriever.retrieve(query, plan, k=k)
+        return result
 
     def close(self) -> None:
-        self.state_chain.close()
         self.store.close()
 
     def delete(self, entry_id: str) -> bool:
-        if self.state_chain.nodes.delete(entry_id):
-            return True
         if self.store.get_by_id(entry_id) is None:
             return False
         self.store.delete([entry_id])
         return True
 
     def update(self, entry_id: str, patch: Dict[str, Any]) -> bool:
-        if self.state_chain.update(entry_id, patch):
-            return True
-        return self.store.update_payload(entry_id, patch)
+        entry = self.store.get_by_id(entry_id)
+        if entry is None:
+            return False
+        allowed = {"memory", "current_topic_id", "source_topic_id", "layer"}
+        unknown = set(patch) - allowed
+        if unknown:
+            raise ValueError(f"Unsupported update fields: {sorted(unknown)}")
+        updated = replace(entry, **patch)
+        self.store.upsert(updated, self.embedder.embed(updated.memory))
+        return True
 
     def stats(self) -> Dict[str, Any]:
-        layers = {
-            layer: self.store.count(layer=layer)
-            for layer in ("L1", "L2", "L3", "L4")
-        }
-        state_count = self.state_chain.count()
-        by_type = {t: self.store.count(entry_type=t) for t in ("factual", "relational")}
-        by_type["state"] = state_count
+        by_layer = {layer: self.store.count(layer=layer) for layer in ("L1", "L2", "L3", "L4")}
+        by_type = {entry_type: self.store.count(entry_type=entry_type) for entry_type in ("factual", "relational")}
         return {
             "total": sum(by_type.values()),
-            "by_layer": layers,
+            "by_layer": by_layer,
             "by_type": by_type,
-            "state_entries": state_count,
-            "embedder": self.embedder.get_stats(),
+            "embedder": self.embedder.get_stats() if hasattr(self.embedder, "get_stats") else {},
             "llm": self.llm.get_stats() if hasattr(self.llm, "get_stats") else {},
         }
 
@@ -166,7 +123,6 @@ class LayerMemory:
         dims = getattr(self.config.embedder, "embedding_dims", None)
         if dims:
             return int(dims)
-        # Learn it from the backend rather than making the caller declare it.
         probe = self.embedder.embed("dimension probe")
         dims = getattr(self.config.embedder, "embedding_dims", None) or len(probe)
         return int(dims)

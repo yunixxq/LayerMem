@@ -20,13 +20,9 @@
   "buffer_token_threshold": 4096,
 
   "theta_cluster": 0.75,
-  "theta_dup": 0.92,
-  "theta_confirm": 0.90,
   "theta_retrieval": 0.6,
 
-  "K1": 10,
-  "K2": 7,
-  "K3": 5,
+  "K_count": 2,
 
   "top_k": 10
 }

@@ -1,3 +1,5 @@
+> 历史实验记录：文中的本地 embedding 配置仅用于当时的实验。当前 LayerMem 仅支持 OpenAI 兼容 Embeddings API。
+
 # LayerMem 首版实现 · LoCoMo 验证结果
 
 > 运行日期：2026-09-30 · 代码版本：`src/layermem` 首版

@@ -30,7 +30,7 @@ def test_batches_tail_and_trajectory_isolation():
 
         def extract_memories(self, batch):
             self.calls += 1
-            return {"factual": [{"memory": "Alice has a fact", "source_message_id": 1}], "relational": [], "state": [],
+            return {"factual": ["Alice has a fact"], "relational": [],
                     "meta": {"raw_response": "original response"}}
 
     llm = LLM()
@@ -42,8 +42,8 @@ def test_batches_tail_and_trajectory_isolation():
     assert records[0]["attempts"][0]["result"]["meta"]["raw_response"] == "original response"
     atom = records[0]["atoms"]["factual"][0]
     assert atom["layer"] == "L1"
-    assert atom["topic_id"] is None
-    assert atom["source_dialog_ids"] == ["session-1"]
+    assert atom["current_topic_id"] is None
+    assert atom["memory"] == "Alice has a fact"
 
 
 def test_failure_stops_extraction_with_batch_context():
@@ -63,7 +63,7 @@ def test_token_threshold_and_successful_retry():
             self.calls += 1
             if self.calls == 1:
                 raise ValueError("invalid JSON")
-            return {"factual": [], "relational": [], "state": []}
+            return {"factual": [], "relational": []}
 
     record = next(extract_batches([trajectory("one", 1)], RetryLLM(), 10, 1))
     assert record["trigger"] == "threshold"

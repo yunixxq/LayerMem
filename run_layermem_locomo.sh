@@ -20,8 +20,6 @@ TOOLKITS="$ROOT/memory_toolkits"
 PY="$ROOT/.venv/bin/python"
 LOCOMO="$ROOT/benchmarks/locomo/locomo10.json"
 
-export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-export HF_HUB_OFFLINE=1
 # litellm otherwise tries to fetch a price table from GitHub on every import.
 export LITELLM_LOCAL_MODEL_COST_MAP=True
 
